@@ -1,10 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { auditPage, auditTargetsWithDeadline } from '@/lib/crawler';
+import { auditPage } from '@/lib/crawler';
 import { getTargets, addTarget, updateTarget, saveReport, getSettings } from '@/lib/store';
+import { executeSelfCron } from '@/lib/selfCron';
 import { sendAuditReportEmail } from '@/lib/email';
 import { PageAuditResult, AuditReport } from '@/lib/types';
 
-export const maxDuration = 120; // Allow up to 120s for multi-page crawling and 30s retries
+export const maxDuration = 120; // Allow up to 120s for crawling and retries
 export const dynamic = 'force-dynamic';
 
 export async function POST(req: NextRequest) {
@@ -28,33 +29,30 @@ export async function POST(req: NextRequest) {
     const results: PageAuditResult[] = [];
 
     if (auditAll) {
-      // Audit all active targets
-      const allTargets = await getTargets();
-      const targets = allTargets.filter((t) => t.isActive);
-
-      if (targets.length === 0) {
+      // Non-blocking background execution (202 Accepted) so Render's HTTP proxy never times out
+      const activeTargets = (await getTargets()).filter((t) => t.isActive);
+      if (activeTargets.length === 0) {
         return NextResponse.json(
           { success: false, error: 'No active monitored pages found to audit.' },
           { status: 400 }
         );
       }
 
-      const batchResults = await auditTargetsWithDeadline(
-        targets,
-        defaultRzp,
-        { concurrency: 3, deadlineMs: 100000, maxRetries: 2 },
-        async (targetId, res) => {
-          await updateTarget(targetId, {
-            lastCheckedAt: res.checkedAt,
-            lastStatus: res.statusCode,
-            lastSummary: res.summary,
-            lastButtonsCount: res.totalButtonsFound,
-            lastMatchingCount: res.matchingButtonsCount,
-            lastLoadTimeMs: res.loadTimeMs,
-          });
-        }
+      // Kick off full audit in background and return 202 immediately
+      executeSelfCron('manual').catch((err) => {
+        console.error('[API /api/crawl] Background auditAll error:', err);
+      });
+
+      return NextResponse.json(
+        {
+          success: true,
+          async: true,
+          status: 'running',
+          totalPages: activeTargets.length,
+          message: `Full audit started in background across ${activeTargets.length} monitored page(s).`,
+        },
+        { status: 202 }
       );
-      results.push(...batchResults);
     } else {
       // Audit single target on the fly
       if (!url) {

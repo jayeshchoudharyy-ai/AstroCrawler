@@ -595,10 +595,104 @@ export async function launchAuditBrowser(): Promise<Browser> {
 }
 
 const SLOW_LOAD_THRESHOLD_MS = 5000;
-const MAIN_NAV_TIMEOUT_MS = 20000;
-const SUBPAGE_NAV_TIMEOUT_MS = 25000;
+const HTTP_PRECHECK_TIMEOUT_MS = 8000; // 8s lightweight HTTP pre-check
+const MAIN_NAV_TIMEOUT_MS = 15000; // 15s Playwright main page request
+const SUBPAGE_NAV_TIMEOUT_MS = 15000; // 15s Playwright subpage request
 const MAX_SUBPAGES_TO_CRAWL = 6;
 const SUBPAGE_CONCURRENCY = 3;
+const DEFAULT_BATCH_CONCURRENCY = process.env.RENDER ? 2 : 3;
+
+interface PreCheckResult {
+  ok: boolean;
+  skipBrowser: boolean;
+  statusCode: number | null;
+  statusText: string;
+  retryable: boolean;
+  errorCategory: PageAuditResult['errorCategory'];
+  error?: string;
+  elapsedMs: number;
+}
+
+/**
+ * Stage 1: Lightweight HTTP fetch pre-check (8s timeout, ~0 MB RAM).
+ * Quickly detects DNS/network failures, timeouts, and permanent HTTP errors (400/401/404)
+ * before launching a Playwright page. If 403 is returned (possible bot protection), lets Playwright verify.
+ */
+async function httpPreCheck(url: string): Promise<PreCheckResult> {
+  const t0 = Date.now();
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      redirect: 'follow',
+      signal: AbortSignal.timeout(HTTP_PRECHECK_TIMEOUT_MS),
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 AstroCrawler/2.0',
+      },
+    });
+
+    const elapsedMs = Date.now() - t0;
+    const status = res.status;
+    // Cancel body stream immediately so we don't buffer large HTML in Stage 1
+    await res.body?.cancel().catch(() => {});
+
+    if (status === 200 || status === 301 || status === 403) {
+      // 403 might be WAF/bot challenge on fetch; let Playwright browser verify
+      return {
+        ok: true,
+        skipBrowser: false,
+        statusCode: status,
+        statusText: res.statusText,
+        retryable: false,
+        errorCategory: 'NONE',
+        elapsedMs,
+      };
+    }
+
+    const permanentCodes = [400, 401, 404, 410];
+    if (permanentCodes.includes(status)) {
+      return {
+        ok: false,
+        skipBrowser: true,
+        statusCode: status,
+        statusText: res.statusText || `HTTP ${status}`,
+        retryable: false,
+        errorCategory: 'HTTP_ERROR',
+        error: `Invalid HTTP status code: ${status} ${res.statusText}. Acceptable codes: 200 or 301.`,
+        elapsedMs,
+      };
+    }
+
+    const retryableCodes = [429, 500, 502, 503, 504];
+    return {
+      ok: false,
+      skipBrowser: true,
+      statusCode: status,
+      statusText: res.statusText || `HTTP ${status}`,
+      retryable: retryableCodes.includes(status),
+      errorCategory: 'HTTP_ERROR',
+      error: `Invalid HTTP status code: ${status} ${res.statusText}. Acceptable codes: 200 or 301.`,
+      elapsedMs,
+    };
+  } catch (err: any) {
+    const elapsedMs = Date.now() - t0;
+    const msg = err?.cause?.code || err?.message || 'Network error';
+    const isTimeout =
+      err?.name === 'TimeoutError' ||
+      err?.name === 'AbortError' ||
+      String(msg).toLowerCase().includes('timeout');
+    return {
+      ok: false,
+      skipBrowser: true,
+      statusCode: null,
+      statusText: msg,
+      retryable: true,
+      errorCategory: isTimeout ? 'TIMEOUT' : 'NETWORK',
+      error: `Page is not reachable or timed out: ${msg}`,
+      elapsedMs,
+    };
+  }
+}
 
 /**
  * Intelligent page readiness check without waiting for full networkidle:
@@ -1216,12 +1310,10 @@ export async function auditPageOnce(
 }
 
 /**
- * Main Audit Page with Intelligent Retry Mechanism:
- * - Main page nav timeout: 20s, subpage nav timeout: 25s.
- * - Max 2 retries after initial attempt with 2s and 4s delays.
- * - Max total retry budget: 50 seconds per page.
- * - Retries temporary network failures, timeouts, HTTP 429, 500, 502, 503, 504.
- * - Does NOT retry permanent errors (invalid URLs, HTTP 400, 401, 403, 404).
+ * Main Audit Page with 2-Stage Check & Intelligent Retry Mechanism:
+ * - Stage 1: 8s lightweight HTTP fetch pre-check (0 MB Chromium RAM) with 2s/4s retries on temp errors.
+ * - Stage 2: 15s Playwright domcontentloaded audit (keeping CSS, blocking images/media/fonts).
+ * - Total per-page response/retry budget: 45 seconds.
  */
 export async function auditPage(
   url: string,
@@ -1230,13 +1322,90 @@ export async function auditPage(
   options?: { singlePageOnly?: boolean; browser?: Browser; maxRetries?: number }
 ): Promise<PageAuditResult> {
   const auditStartTime = Date.now();
-  const TOTAL_BUDGET_MS = 50000; // 50-second max retry budget per page
+  const TOTAL_BUDGET_MS = 45000; // 45-second max response/retry budget per page
   const RETRY_DELAYS_MS = [2000, 4000]; // 2s then 4s
   const MAX_RETRIES = options?.maxRetries ?? 2;
 
   const retryLogs: string[] = [];
 
-  // Attempt 1 (Initial)
+  // Validate URL format upfront (permanent error if invalid)
+  try {
+    new URL(url);
+  } catch {
+    return {
+      id: `audit-${Date.now()}`,
+      url,
+      pageName,
+      checkedAt: new Date().toISOString(),
+      isAvailable: false,
+      statusCode: null,
+      statusText: 'Invalid URL format',
+      isStatusValid: false,
+      loadTimeMs: 0,
+      expectedRazorpayLink,
+      expectedSlug: extractRazorpaySlug(expectedRazorpayLink),
+      crawledPages: [url],
+      totalButtonsFound: 0,
+      matchingButtonsCount: 0,
+      mismatchButtonsCount: 0,
+      buttons: [],
+      errors: [`Invalid URL format: "${url}"`],
+      summary: 'FAIL',
+      auditStatus: 'FAILED',
+      errorCategory: 'NETWORK',
+      failureReason: `Invalid URL format: "${url}"`,
+      retryCount: 0,
+      retryLogs: ['[Pre-Check] Invalid URL format (permanent error, 0 retries).'],
+      finalErrorTriggered: true,
+    };
+  }
+
+  // Stage 1: Fast HTTP pre-check with lightweight retries before launching Playwright
+  let preCheckRetries = 0;
+  let preCheck = await httpPreCheck(url);
+
+  while (!preCheck.ok && preCheck.retryable && preCheckRetries < MAX_RETRIES) {
+    const delayMs = RETRY_DELAYS_MS[preCheckRetries] ?? 4000;
+    if (Date.now() - auditStartTime + delayMs >= TOTAL_BUDGET_MS) break;
+    preCheckRetries++;
+    retryLogs.push(`[Pre-Check Attempt ${preCheckRetries}] Temporary failure (${preCheck.statusText}). Retrying in ${delayMs / 1000}s...`);
+    await new Promise((r) => setTimeout(r, delayMs));
+    preCheck = await httpPreCheck(url);
+  }
+
+  if (!preCheck.ok && preCheck.skipBrowser) {
+    const totalSec = ((Date.now() - auditStartTime) / 1000).toFixed(1);
+    retryLogs.push(`[Pre-Check Final - ${totalSec}s] ${preCheck.error}`);
+    return {
+      id: `audit-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+      url,
+      pageName,
+      checkedAt: new Date().toISOString(),
+      isAvailable: preCheck.statusCode !== null,
+      statusCode: preCheck.statusCode,
+      statusText: preCheck.statusText,
+      isStatusValid: false,
+      loadTimeMs: Date.now() - auditStartTime,
+      expectedRazorpayLink,
+      expectedSlug: extractRazorpaySlug(expectedRazorpayLink),
+      crawledPages: [url],
+      totalButtonsFound: 0,
+      matchingButtonsCount: 0,
+      mismatchButtonsCount: 0,
+      buttons: [],
+      errors: [preCheck.error || 'Page unreachable'],
+      summary: 'FAIL',
+      auditStatus: 'FAILED',
+      errorCategory: preCheck.errorCategory,
+      failureReason: preCheck.error,
+      consoleErrors: [],
+      retryCount: preCheckRetries,
+      retryLogs,
+      finalErrorTriggered: true,
+    };
+  }
+
+  // Stage 2: Playwright Browser Audit (15s nav, JS countdowns, buttons, redirects)
   const firstAttempt = await auditPageOnce(url, expectedRazorpayLink, pageName, options);
 
   const isFirstPassing =
@@ -1367,7 +1536,7 @@ export async function auditTargetsWithDeadline(
   options?: { concurrency?: number; deadlineMs?: number; maxRetries?: number },
   onTargetCompleted?: (targetId: string, result: PageAuditResult) => Promise<void> | void
 ): Promise<PageAuditResult[]> {
-  const concurrency = options?.concurrency ?? 3;
+  const concurrency = options?.concurrency ?? DEFAULT_BATCH_CONCURRENCY;
   const deadlineMs = options?.deadlineMs ?? 100000;
   const maxRetries = options?.maxRetries ?? 2;
   const batchStart = Date.now();

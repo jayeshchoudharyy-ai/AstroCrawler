@@ -89,13 +89,10 @@ export default function Home() {
   const handleRunAll = async () => {
     setIsRunningAll(true);
     setBannerNotice(null);
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 130000);
     try {
       const res = await fetch('/api/crawl', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        signal: controller.signal,
         body: JSON.stringify({
           auditAll: true,
           sendEmail: true,
@@ -105,7 +102,47 @@ export default function Home() {
 
       const data = await res.json();
       if (!res.ok || !data.success) {
-        throw new Error(data.error || 'Failed to complete full audit');
+        throw new Error(data.error || 'Failed to start full audit');
+      }
+
+      if (res.status === 202 || data.async) {
+        setBannerNotice({
+          type: 'success',
+          message: `Audit started in background across ${data.totalPages || targets.length} page(s). Updating live...`,
+        });
+
+        // Poll /api/cron every 3 seconds until background audit finishes (max ~3 mins)
+        let completed = false;
+        for (let i = 0; i < 60; i++) {
+          await new Promise((r) => setTimeout(r, 3000));
+          const statusRes = await fetch('/api/cron');
+          const statusData = await statusRes.json();
+          await fetchTargetsAndSettings();
+
+          if (statusData?.status && statusData.status.isRunning === false) {
+            setCronState(statusData.status);
+            await fetchReports();
+            const passed = statusData.status.lastPassedPages ?? 0;
+            const total = statusData.status.lastTotalPages ?? data.totalPages ?? targets.length;
+            const emailNote = statusData.status.lastEmailSent
+              ? `Report emailed to ${settings.recipientEmail}.`
+              : `Email note: ${statusData.status.lastEmailError || 'Completed'}.`;
+            setBannerNotice({
+              type: 'success',
+              message: `Full audit completed (${passed}/${total} healthy). ${emailNote}`,
+            });
+            completed = true;
+            break;
+          }
+        }
+
+        if (!completed) {
+          setBannerNotice({
+            type: 'error',
+            message: 'Audit is still running in background. Check Audit Reports shortly.',
+          });
+        }
+        return;
       }
 
       await fetchTargetsAndSettings();
@@ -121,16 +158,11 @@ export default function Home() {
         message: `Audit completed across ${data.report.totalPages} page(s). ${emailNote}`,
       });
     } catch (err: any) {
-      const msg =
-        err.name === 'AbortError'
-          ? 'Audit request timed out on server. Check Audit Reports or run pages individually.'
-          : err.message || 'An error occurred during full audit';
       setBannerNotice({
         type: 'error',
-        message: msg,
+        message: err.message || 'An error occurred during full audit',
       });
     } finally {
-      clearTimeout(timeoutId);
       setIsRunningAll(false);
     }
   };

@@ -448,7 +448,8 @@ export async function rescheduleSelfCron() {
       clearInterval(globalObj.__selfCronWatcher);
     }
     globalObj.__selfCronWatcher = setInterval(() => {
-      checkAndRunDueSchedule(1).catch((err) => {
+      // Grace of 2 min: covers the 20s polling gap so a slot is never missed
+      checkAndRunDueSchedule(2).catch((err) => {
         console.error('[Self-Cron Watcher] Interval error:', err);
       });
     }, 20000);
